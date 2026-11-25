@@ -1,0 +1,14 @@
+{
+  "name": "ask",
+  "owner": {
+    "name": "sharath-c-s",
+    "url": "https://github.com/sharath-c-s"
+  },
+  "plugins": [
+    {
+      "name": "ask-router",
+      "source": "./ask-router",
+      "description": "Per-session /ask mode: each prompt is answered fresh, sending earlier turns and total-recall notes only when relevant"
+    }
+  ]
+}
