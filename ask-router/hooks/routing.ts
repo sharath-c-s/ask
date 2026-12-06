@@ -114,6 +114,43 @@ export function parseHits(stdout: string): RecalledNote[] {
   }
 }
 
+/** What one `claude -p --output-format stream-json` line adds to the log pane, and the final answer when it is the result. */
+export function streamEvent(line: string): { lines: string[]; result?: { text: string; isError: boolean } } {
+  let ev: any
+  try {
+    ev = JSON.parse(line)
+  } catch {
+    return { lines: line.trim() ? [oneLine(line, 300)] : [] }
+  }
+  if (ev?.type === 'system' && ev.subtype === 'init') return { lines: [`start · ${ev.model ?? '?'} · ${(ev.tools ?? []).length} tools`] }
+  if (ev?.type === 'assistant' || ev?.type === 'user') {
+    const lines: string[] = []
+    for (const c of ev.message?.content ?? []) {
+      if (c?.type === 'text' && c.text?.trim()) lines.push(`» ${oneLine(c.text, 300)}`)
+      else if (c?.type === 'tool_use') lines.push(`▸ ${c.name} ${oneLine(toolArg(c.input), 200)}`)
+      else if (c?.type === 'tool_result') {
+        const body = typeof c.content === 'string' ? c.content : (c.content ?? []).map((x: any) => x?.text ?? '').join(' ')
+        lines.push(`  ${c.is_error ? '✗' : '✓'} ${oneLine(body, 160) || '(empty)'}`)
+      }
+    }
+    return { lines }
+  }
+  if (ev?.type === 'result') {
+    const cost = typeof ev.total_cost_usd === 'number' ? ` · $${ev.total_cost_usd.toFixed(3)}` : ''
+    const secs = typeof ev.duration_ms === 'number' ? ` · ${Math.round(ev.duration_ms / 1000)}s` : ''
+    const text = typeof ev.result === 'string' ? ev.result : ''
+    return { lines: [`${ev.is_error ? 'failed' : 'done'} · ${ev.num_turns ?? '?'} turns${cost}${secs}`], result: { text, isError: !!ev.is_error } }
+  }
+  return { lines: [] }
+}
+
+// The one argument that says what a tool call does; the whole input as JSON otherwise.
+function toolArg(input: any): string {
+  if (!input || typeof input !== 'object') return ''
+  const key = ['command', 'file_path', 'pattern', 'path', 'url', 'query', 'prompt'].find(k => typeof input[k] === 'string')
+  return key ? input[key] : JSON.stringify(input)
+}
+
 function oneLine(s: string, n: number): string {
   return s.split(/\s+/).join(' ').slice(0, n)
 }

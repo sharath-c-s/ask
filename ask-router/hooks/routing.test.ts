@@ -6,6 +6,7 @@ import {
   parseHits,
   parsePrefix,
   promptWithContext,
+  streamEvent,
   traceLine,
 } from './routing'
 
@@ -62,4 +63,16 @@ test('hits JSON is validated', async () => {
   expect(parseHits('[{"ref":"events#1","line":"- x"},{"ref":2},{"line":"y"}]')).toEqual([{ ref: 'events#1', line: '- x' }])
   expect(parseHits('not json')).toEqual([])
   expect(parseHits('{"ref":"a","line":"b"}')).toEqual([])
+})
+
+test('stream-json events become log lines; the result event carries the answer', async () => {
+  const tool = JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'ls -la' } }] } })
+  expect(streamEvent(tool)).toEqual({ lines: ['▸ Bash ls -la'] })
+  const res = JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', content: [{ type: 'text', text: 'a\nb' }], is_error: true }] } })
+  expect(streamEvent(res)).toEqual({ lines: ['  ✗ a b'] })
+  const end = streamEvent(JSON.stringify({ type: 'result', result: 'hi', is_error: false, num_turns: 1 }))
+  expect(end.result).toEqual({ text: 'hi', isError: false })
+  expect(end.lines).toEqual(['done · 1 turns'])
+  expect(streamEvent('not json')).toEqual({ lines: ['not json'] })
+  expect(streamEvent(JSON.stringify({ type: 'stream_event' }))).toEqual({ lines: [] })
 })

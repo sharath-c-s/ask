@@ -1,7 +1,16 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 // Hooks registered here sit beneath the mod and stand for the engine.
-type Calls = { engineSteps: number; gate: string[]; answer: string[]; argv: string[][]; submitted: string[]; newestUser?: string }
+type Calls = {
+  engineSteps: number
+  gate: string[]
+  answer: string[]
+  argv: string[][]
+  submitted: string[]
+  agentInput: string[]
+  written: Record<string, string>
+  newestUser?: string
+}
 type Opts = { gate?: string; failGate?: boolean; agentExit?: number }
 
 function engine(on: any, calls: Calls, opts: Opts = {}) {
@@ -14,7 +23,29 @@ function engine(on: any, calls: Calls, opts: Opts = {}) {
   on('ui.log', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
   on('session.id', () => ({ value: 'live-session' }))
-  on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_ROOT: '/plugin' } }))
+  on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_ROOT: '/plugin', CLAUDE_PLUGIN_DATA: '/data' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('fs.write', (_: unknown, e: { path: string; data: { base64: string } }) => {
+    calls.written[e.path] = e.data.base64
+    return { value: undefined }
+  })
+  // claude -p in stream-json mode: one tool call, its result, then the final result event.
+  on('process.spawn', async function* (_: unknown, e: { argv: string[]; input?: string }) {
+    calls.argv.push([...e.argv])
+    calls.agentInput.push(e.input ?? '')
+    const exit = opts.agentExit ?? 0
+    const ev = (x: unknown) => JSON.stringify(x) + '\n'
+    yield { stream: 'stdout', text: ev({ type: 'system', subtype: 'init', model: 'sonnet', tools: ['Read'] }) }
+    yield { stream: 'stdout', text: ev({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'README.md' } }] } }).slice(0, 20) }
+    yield { stream: 'stdout', text: ev({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'README.md' } }] } }).slice(20) }
+    if (exit) {
+      yield { stream: 'stderr', text: 'boom\n' }
+      return { value: { code: exit, signal: null } }
+    }
+    yield { stream: 'stdout', text: ev({ type: 'result', result: 'AGENT ANSWER', is_error: false, num_turns: 2, total_cost_usd: 0.01, duration_ms: 3000 }) }
+    // A test's stand-in for a call on $ returns { value }, a stream's end included.
+    return { value: { code: 0, signal: null } }
+  })
   on('session.cwd', () => ({ value: '/' }))
   on('session.messages', () => ({ value: calls.newestUser === undefined ? [] : [{ role: 'user', text: calls.newestUser, toolUses: [] }] }))
   on('process.run', (_: unknown, e: { argv: string[] }) => {
@@ -55,7 +86,7 @@ async function turn($: any, text: string, extra: Record<string, unknown> = {}): 
 }
 
 async function setup($: any, on: any, opts: Opts = {}, askOn = true): Promise<Calls> {
-  const calls: Calls = { engineSteps: 0, gate: [], answer: [], argv: [], submitted: [] }
+  const calls: Calls = { engineSteps: 0, gate: [], answer: [], argv: [], submitted: [], agentInput: [], written: {} }
   engine(on, calls, opts)
   if (askOn) await $.command.run({ command: 'ask', args: 'on', origin: USER, presentation: { isFullscreen: false, columns: 80 } })
   return calls
@@ -98,10 +129,13 @@ test('">> " is the one way to a normal full-history turn, attachments included',
   expect(calls.engineSteps).toBe(1)
 })
 
-test('attachments without ">> " are refused', async ($, on) => {
-  await setup($, on)
-  const r = await $.prompt.submit({ text: 'what is in this image', wait: false, origin: USER, attachments: [{ type: 'image' }] })
-  expect(r.drop).toContain('attachments')
+test('an attachment ask mode cannot read is refused, never passed on bare', async ($, on) => {
+  // The test host answers no $.prompt.media (the engine's own read), so this exercises the failure path;
+  // the saved-file path is checked live.
+  const calls = await setup($, on)
+  const r = await $.prompt.submit({ text: 'what is this', wait: false, origin: USER, attachments: [{ type: 'image', id: 'x' }] })
+  expect(r.drop).toContain('could not read an attachment')
+  expect(calls.submitted.length).toBe(0)
 })
 
 test('a turn with no bound question answers with an error, never the engine or a guess', async ($, on) => {
@@ -115,10 +149,19 @@ test('model-running commands and non-user messages are refused, never sent', asy
   const calls = await setup($, on)
   await $.prompt.submit({ text: '/review', wait: false, origin: USER, command: { name: 'review', args: '' } })
   expect(await step($)).toContain('/review needs the full session')
-  const held = await $.prompt.submit({ text: 'task done: secret', wait: false, origin: { kind: 'task-notification' } })
-  expect(held.drop).toContain('held a task-notification message')
-  expect(calls.submitted).not.toContain('task done: secret')
+  const held = await $.prompt.submit({ text: 'peer says: secret', wait: false, origin: { kind: 'peer' } })
+  expect(held.drop).toContain('held a peer message')
+  expect(calls.submitted).not.toContain('peer says: secret')
   expect(calls.engineSteps).toBe(0)
+  expect(calls.gate.length + calls.answer.length).toBe(0)
+})
+
+test('a background task notification gets a normal full-history turn', async ($, on) => {
+  const calls = await setup($, on)
+  const r = await $.prompt.submit({ text: '<task-notification>build done</task-notification>', wait: false, origin: { kind: 'task-notification' } })
+  expect(r.drop).toBeUndefined()
+  expect(await step($)).toContain('ENGINE')
+  expect(calls.engineSteps).toBe(1)
   expect(calls.gate.length + calls.answer.length).toBe(0)
 })
 
@@ -143,7 +186,7 @@ test('a failing gate answers with an error, never the engine', async ($, on) => 
 
 test('the tools route runs a separate claude process; a failed run is not kept as an exchange', async ($, on) => {
   const calls = await setup($, on, { gate: '{"prev":[],"recall":[],"needsTools":true}', agentExit: 1 })
-  expect(await turn($, 'read the README')).toContain('agent run failed')
+  expect(await turn($, 'read the README')).toContain('agent run failed (exit 1): boom')
   expect(calls.argv.find(a => a[0] === 'claude')?.includes('-p')).toBe(true)
   const recall = calls.argv.find(a => a.includes('--hits-json'))
   expect(recall?.[1]).toBe('/plugin/scripts/ask.py')
@@ -152,11 +195,28 @@ test('the tools route runs a separate claude process; a failed run is not kept a
   expect(status.text).toContain('0 exchanges kept')
 })
 
-test('a mid-turn prompt with attachments is refused, not queued without them', async ($, on) => {
+test('a mid-turn ">> " prompt with attachments is refused, not queued without them', async ($, on) => {
   const calls = await setup($, on)
   const r = await $.prompt.submit({ text: '>> what is this', wait: false, origin: USER, turnId: 'running', attachments: [{ type: 'image' }] })
-  expect(r.drop).toContain('cannot queue attachments')
+  expect(r.drop).toContain('cannot queue ">> " attachments')
   expect(calls.submitted.length).toBe(0)
+})
+
+test('the log pane shows the claude -p run as it streams', async ($, on) => {
+  mock.clock(on)
+  await setup($, on, { gate: '{"prev":[],"recall":[],"needsTools":true}' })
+  await turn($, 'read the README')
+  const ui = await $.ui.mount({
+    plugin: 'ask-router',
+    component: 'Pane',
+    requestId: 'ask-log',
+    surface: 'terminal',
+    props: { title: 'ask · claude -p', isFocused: false, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 20 }, view: {} },
+  })
+  expect((await ui.find({ type: 'Text', text: /── read the README/ }))?.text).toBe('── read the README')
+  expect((await ui.find({ type: 'Text', text: /Read README/ }))?.text).toBe('▸ Read README.md')
+  expect((await ui.find({ type: 'Text', text: /^done/ }))?.text).toBe('done · 2 turns · $0.010 · 3s')
+  await ui.unmount()
 })
 
 test('a throw outside the answer path fails closed through the catch handler', async ($, on) => {

@@ -26,6 +26,7 @@ Requirements: Claude Code with plugin hooks (mods) support, and `python3` on `PA
 | `/ask on` | Turn on ask mode for this session |
 | `/ask off` | Turn it off (normal Claude Code again) |
 | `/ask status` | Show the state and how many exchanges are kept |
+| `/ask log` | Open the side pane that streams each `claude -p` run (tool calls, results, cost). It also opens by itself on a wide terminal |
 | `question` | Ask; the router picks the context |
 | `+ question` | Also send the previous exchange |
 | `- question` | Send no context at all |
@@ -52,9 +53,10 @@ Models: haiku for the routing decision, sonnet for answers. Change `GATE_MODEL` 
 The plugin fails closed. In ask mode:
 
 - A turn that the plugin cannot tie to a question you typed answers with an error. Nothing is sent.
-- Messages you did not type (background task notifications, other sessions, other plugins) are held. You see their text, but no model gets it. Use `>> ` or `/ask off` to act on them.
+- Background task notifications get a normal full-history turn: only `>> ` turns start such tasks, so the follow-up belongs to that thread.
+- Other messages you did not type (other sessions, other plugins, scheduled prompts) are held. You see their text, but no model gets it. Use `>> ` or `/ask off` to act on them.
 - Slash commands that ask the model (skills, `/review`) do not run. Run `/ask off` first.
-- Attachments need `>> `.
+- Attachments (pasted images, PDFs) are saved to the plugin's data folder and sent to the `claude -p` tools route, which reads them with the Read tool. With `>> ` they go to the main model as usual.
 - A prompt typed while an answer runs is queued and runs as its own turn, with its prefix.
 
 ## Optional: total-recall notes
